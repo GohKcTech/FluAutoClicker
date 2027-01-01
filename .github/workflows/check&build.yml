@@ -12,7 +12,8 @@ on:
       - "src-tauri/**"
   push:
     branches:
-      - next
+      - release
+      - pre-release
     paths:
       - ".github/workflows/check&build.yml"
       - "package.json"
