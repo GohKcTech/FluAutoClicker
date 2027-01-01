@@ -3,6 +3,8 @@ use crate::engine::config_store::{
     MAX_MACRO_REPEAT_DURATION_MS, MAX_REPEAT_COUNT, MAX_VARIATION_MS, MIN_CPS, MIN_HOLD_DURATION,
     MIN_JIGGLER_DISTANCE, MIN_JIGGLER_INTERVAL_MS, MIN_MACRO_REPEAT_DURATION_MS, MIN_REPEAT_COUNT,
 };
+use crate::engine::executor::Cancellation;
+use crate::engine::runtime::{AppMode, StopPolicy};
 use crate::engine::state::{
     AppState, ClickMode, HoldUnit, JigglerPattern, KeyboardModifier, MouseButton, PositionMode,
     RepeatMode, RepeatUnit, RuntimeHotkeys,
@@ -502,43 +504,74 @@ pub async fn delete_profile_cmd(
 }
 
 #[tauri::command]
-pub fn toggle_clicker(
+pub async fn toggle_clicker(
     state: State<'_, Arc<AppState>>,
     app: AppHandle,
     source: Option<String>,
-) -> bool {
+) -> Result<bool, String> {
     let current_running = state.is_running.load(Ordering::SeqCst);
     let new_state = !current_running;
 
-    state.is_running.store(new_state, Ordering::SeqCst);
     if new_state {
+        if let Err(error) = state
+            .runtime_coordinator
+            .start(AppMode::Mouse, StopPolicy::UntilStopped)
+            .await
+        {
+            let _ = app.emit(
+                "status-changed",
+                serde_json::json!({ "running": false, "error": format!("Could not start clicker: {error:?}") }),
+            );
+            return Ok(false);
+        }
+        *state.mouse_cancel.lock().unwrap() = Cancellation::new();
+        state.is_running.store(true, Ordering::SeqCst);
         prepare_ozone_for_clicker_start(state.inner(), &app, source.as_deref() == Some("button"));
     } else {
         state.ozone_anchor_ready.store(false, Ordering::SeqCst);
         state
             .ozone_wait_for_click_anchor
             .store(false, Ordering::SeqCst);
+        // Interrupt an in-flight hold. The click worker completes Idle only
+        // after its InputSession has released the button.
+        let _ = state.runtime_coordinator.begin_stop().await;
+        {
+            let cancel = state.mouse_cancel.lock().unwrap();
+            cancel.cancel();
+        }
+        state.is_running.store(false, Ordering::SeqCst);
     }
     let _ = app.emit(
         "status-changed",
         serde_json::json!({ "running": new_state }),
     );
-    new_state
+    Ok(new_state)
 }
 
 #[tauri::command]
-pub fn set_active_app_mode(state: State<'_, Arc<AppState>>, mode: String) -> Result<(), String> {
-    match mode.as_str() {
-        "mouse" | "keyboard" | "macro" => {
-            let mut active_mode = state
-                .active_mode
-                .lock()
-                .map_err(|_| "Failed to lock active mode.".to_string())?;
-            *active_mode = mode;
-            Ok(())
-        }
-        _ => Err("Unknown app mode.".to_string()),
-    }
+pub async fn set_active_app_mode(
+    state: State<'_, Arc<AppState>>,
+    mode: String,
+) -> Result<(), String> {
+    let runtime_mode = match mode.as_str() {
+        "mouse" => AppMode::Mouse,
+        "keyboard" => AppMode::Keyboard,
+        "macro" => AppMode::Macro,
+        _ => return Err("Unknown app mode.".to_string()),
+    };
+
+    state
+        .runtime_coordinator
+        .set_selected_mode(runtime_mode)
+        .await
+        .map_err(|error| format!("Cannot change mode while active: {error:?}"))?;
+
+    let mut active_mode = state
+        .active_mode
+        .lock()
+        .map_err(|_| "Failed to lock active mode.".to_string())?;
+    *active_mode = mode;
+    Ok(())
 }
 
 #[tauri::command]
@@ -1166,16 +1199,40 @@ chmod 660 /dev/uinput 2>/dev/null || true
 }
 
 #[tauri::command]
-pub fn toggle_keyboard_clicker(state: State<'_, Arc<AppState>>, app: AppHandle) -> bool {
+pub async fn toggle_keyboard_clicker(
+    state: State<'_, Arc<AppState>>,
+    app: AppHandle,
+) -> Result<bool, String> {
     let current_running = state.kb_is_running.load(Ordering::SeqCst);
     let new_state = !current_running;
 
-    state.kb_is_running.store(new_state, Ordering::SeqCst);
+    if new_state {
+        if let Err(error) = state
+            .runtime_coordinator
+            .start(AppMode::Keyboard, StopPolicy::UntilStopped)
+            .await
+        {
+            let _ = app.emit(
+                "keyboard-status-changed",
+                serde_json::json!({ "running": false, "error": format!("Could not start keyboard clicker: {error:?}") }),
+            );
+            return Ok(false);
+        }
+        *state.keyboard_cancel.lock().unwrap() = Cancellation::new();
+        state.kb_is_running.store(true, Ordering::SeqCst);
+    } else {
+        let _ = state.runtime_coordinator.begin_stop().await;
+        {
+            let cancel = state.keyboard_cancel.lock().unwrap();
+            cancel.cancel();
+        }
+        state.kb_is_running.store(false, Ordering::SeqCst);
+    }
     let _ = app.emit(
         "keyboard-status-changed",
         serde_json::json!({ "running": new_state }),
     );
-    new_state
+    Ok(new_state)
 }
 
 #[tauri::command]
@@ -1352,6 +1409,16 @@ fn sanitize_macro_action_config(config: &mut MacroActionConfig) {
     }
 }
 
+fn reject_new_raw_move(config: &MacroActionConfig) -> Result<(), String> {
+    if matches!(config, MacroActionConfig::RawMove { .. }) {
+        return Err(
+            "Raw mouse moves are a legacy playback format and cannot be created or updated."
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
 #[tauri::command]
 pub fn set_window_acrylic(
     window: Window,
@@ -1375,6 +1442,7 @@ pub async fn add_macro_action(
 ) -> Result<(), String> {
     let mut config: MacroActionConfig =
         serde_json::from_str(&action_json).map_err(|e| format!("Failed to parse action: {}", e))?;
+    reject_new_raw_move(&config)?;
     sanitize_macro_action_config(&mut config);
 
     let id = state
@@ -1411,6 +1479,7 @@ pub async fn update_macro_action(
 ) -> Result<(), String> {
     let mut config: MacroActionConfig =
         serde_json::from_str(&action_json).map_err(|e| format!("Failed to parse action: {}", e))?;
+    reject_new_raw_move(&config)?;
     sanitize_macro_action_config(&mut config);
 
     let mut actions = state.macro_engine.actions.lock().await;
@@ -1465,6 +1534,7 @@ pub async fn duplicate_macro_action(
         .action_id_counter
         .fetch_add(1, Ordering::SeqCst);
     let mut duplicated = actions[index].clone();
+    reject_new_raw_move(&duplicated.config)?;
     duplicated.id = id;
     actions.insert(index + 1, duplicated);
     drop(actions);
@@ -1526,10 +1596,7 @@ pub async fn clear_macros(state: State<'_, Arc<AppState>>) -> Result<(), String>
     drop(actions);
 
     *state.macro_engine.player_state.lock().await = MacroPlayerState::Stopped;
-    state
-        .macro_engine
-        .cancel_playback
-        .store(true, Ordering::SeqCst);
+    let _ = state.runtime_coordinator.cancel_macro().await;
     state
         .macro_engine
         .recording_active
@@ -1555,7 +1622,7 @@ pub async fn toggle_macro_player(
     match current_state {
         MacroPlayerState::Playing => {
             drop(state.macro_engine.player_state.lock().await);
-            crate::engine::macro_engine::playback::stop_playback(&state.macro_engine, app).await;
+            crate::engine::macro_engine::playback::stop_playback(state.inner(), app).await;
             Ok(false)
         }
         MacroPlayerState::Recording => {
@@ -1563,7 +1630,8 @@ pub async fn toggle_macro_player(
         }
         MacroPlayerState::Stopped => {
             drop(state.macro_engine.player_state.lock().await);
-            crate::engine::macro_engine::playback::start_playback(&state.macro_engine, app).await?;
+            crate::engine::macro_engine::playback::start_playback(state.inner().clone(), app)
+                .await?;
             Ok(true)
         }
     }
@@ -1984,5 +2052,19 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn raw_moves_are_rejected_for_new_or_copied_action_configs() {
+        assert!(reject_new_raw_move(&MacroActionConfig::RawMove {
+            points: vec![(1, 2, 0)],
+        })
+        .is_err());
+        assert!(reject_new_raw_move(&MacroActionConfig::Move {
+            x: 1,
+            y: 2,
+            style: MacroMoveStyle::Instant,
+        })
+        .is_ok());
     }
 }

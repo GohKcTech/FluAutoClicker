@@ -12,15 +12,16 @@
     "build": "tsc && vite build --config vite.config.mjs --configLoader native",
     "preview": "vite preview --config vite.config.mjs --configLoader native",
     "test:rust": "cargo test --manifest-path src-tauri/Cargo.toml",
+    "test:timing": "node --test --experimental-strip-types src/scripts/interval.ts src/scripts/interval.test.ts",
     "tauri": "tauri"
   },
   "dependencies": {
-    "@tauri-apps/api": "^2",
+    "@tauri-apps/api": "~2.10.1",
     "@tauri-apps/plugin-dialog": "^2.7.0",
     "@tauri-apps/plugin-opener": "^2"
   },
   "devDependencies": {
-    "@tauri-apps/cli": "^2",
+    "@tauri-apps/cli": "~2.10.1",
     "typescript": "~5.6.2",
     "vite": "^6.0.3"
   }
